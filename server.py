@@ -1,10 +1,12 @@
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 import anthropic
+import openai
 import subprocess
 import os
 import uuid
 import threading
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -13,6 +15,9 @@ app = Flask(__name__)
 CORS(app)
 
 client = anthropic.Anthropic()
+openai_client = openai.OpenAI()
+ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY")
+VOICE_ID = "EST9Ui6982FZPSi7gCHi"
 
 jobs = {}
 cache = {}
@@ -40,6 +45,12 @@ SCENE 3 (Core Concept): CAUSE: [...] EFFECT: [...] VISUAL DEVICE: [...] LAYOUT: 
 SCENE 4 (Key Insight): CAUSE: [...] EFFECT: [...] VISUAL DEVICE: [...] LAYOUT: [...]
 SCENE 5 (Surprising Fact): CAUSE: [...] EFFECT: [...] VISUAL DEVICE: [...] LAYOUT: [...]"""
 
+NARRATION_PROMPT = """You are a science communicator writing spoken narration for a short educational video.
+
+Given the question and the scene outline below, write a natural-sounding spoken script, 3-5 sentences, that a narrator would read aloud while watching the video. Match the pacing to the scenes — it should take roughly 60-90 seconds to read aloud at a natural pace.
+
+Return ONLY the narration text, no scene labels, no markdown, no stage directions — just the words to be spoken."""
+
 CODE_PROMPT = """You are an expert Manim animator. Convert the given cause-and-effect outline into a complete Manim Python script that makes each mechanism visually obvious.
 
 STRICT RULES:
@@ -58,6 +69,7 @@ STRICT RULES:
 - Return ONLY raw Python code, zero markdown, zero backticks, zero explanation
 - NEVER call run_time as an argument on .shift(), .move_to(), .rotate(), or any Mobject method directly — run_time only belongs inside self.play(...)
 - Use obj.animate.shift(...) inside self.play() for any movement
+- CRITICAL: never place an .animate call (e.g. obj.animate.shift(...)) inside a VGroup(...), list, or any container — .animate builders can ONLY be used directly inside self.play(...), nowhere else
 - CRITICAL: every coordinate/point must have exactly 3 numbers (x, y, z) — always end points with 0 for 2D, e.g. use [-2, 0, 0] never [-2, 0]. This applies to Polygon points, move_to, and any raw coordinate list.
 - CRITICAL: for put_start_and_end_on() and any Arrow start/end points, always use full 3D vectors like ORIGIN, UP*2, LEFT*3, or explicit [x, y, 0] — never a 2-value coordinate like [x, y] or a bare number
 - CRITICAL: before starting each new scene section (except the very first), clear the previous one first with: if self.mobjects: self.play(FadeOut(*self.mobjects), run_time=0.5) — this guards against calling FadeOut with nothing on screen, which crashes. Never let text or shapes from one scene overlap with the next.
@@ -107,36 +119,78 @@ def get_text(response):
     return next(block.text for block in response.content if block.type == "text").strip()
 
 
+def generate_narration_audio(text, output_path):
+    response = requests.post(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE_ID}",
+        headers={
+            "xi-api-key": ELEVENLABS_API_KEY,
+            "Content-Type": "application/json"
+        },
+        json={
+            "text": text,
+            "model_id": "eleven_turbo_v2_5",
+            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
+        }
+    )
+    if response.status_code == 200:
+        with open(output_path, "wb") as f:
+            f.write(response.content)
+        return True
+    else:
+        print("ElevenLabs error:", response.status_code, response.text[:300])
+        return False
+
+
 def run_job(job_id, question):
     try:
         jobs[job_id] = {"status": "planning"}
 
-        outline_response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=1200,
-            system=OUTLINE_PROMPT,
-            messages=[{"role": "user", "content": f"Question: {question}"}]
+        outline_response = openai_client.chat.completions.create(
+            model="gpt-5.5",
+            max_completion_tokens=3000,
+            messages=[
+                {"role": "system", "content": OUTLINE_PROMPT},
+                {"role": "user", "content": f"Question: {question}"}
+            ]
         )
-        outline = get_text(outline_response)
+        outline = outline_response.choices[0].message.content.strip()
+        if not outline:
+            raise ValueError("OpenAI returned empty outline")
 
         jobs[job_id]["status"] = "generating"
 
-        code_response = client.messages.create(
-            model="claude-sonnet-5",
-            max_tokens=6000,
-            system=CODE_PROMPT,
-            messages=[{
-                "role": "user",
-                "content": f"Question: {question}\n\nOutline to follow:\n{outline}"
-            }]
+        code_response = openai_client.chat.completions.create(
+            model="gpt-5.5",
+            max_completion_tokens=12000,
+            messages=[
+                {"role": "system", "content": CODE_PROMPT},
+                {"role": "user", "content": f"Question: {question}\n\nOutline to follow:\n{outline}"}
+            ]
         )
-        code = get_text(code_response)
+        code = code_response.choices[0].message.content.strip()
+        if not code:
+            raise ValueError("OpenAI returned empty code")
 
         if code.startswith("```"):
             code = code.split("```")[1]
             if code.startswith("python"):
                 code = code[len("python"):]
             code = code.strip()
+
+        jobs[job_id]["status"] = "narrating"
+
+        narration_response = openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            max_tokens=500,
+            messages=[
+                {"role": "system", "content": NARRATION_PROMPT},
+                {"role": "user", "content": f"Question: {question}\n\nOutline:\n{outline}"}
+            ]
+        )
+        narration_text = narration_response.choices[0].message.content.strip()
+
+        narration_path = f"/tmp/narration_{job_id}.mp3"
+        narration_ok = generate_narration_audio(narration_text, narration_path)
 
         jobs[job_id]["status"] = "rendering"
 
@@ -147,13 +201,17 @@ def run_job(job_id, question):
         result = subprocess.run([
             "manim", "-ql", "--media_dir", f"/tmp/media_{job_id}",
             script_path, "EdAnimation"
-        ], capture_output=True, text=True, timeout=180)
+        ], capture_output=True, text=True, timeout=300)
 
         video_path = f"/tmp/media_{job_id}/videos/{job_id}/480p15/EdAnimation.mp4"
 
         if result.returncode == 0 and os.path.exists(video_path):
-            jobs[job_id] = {"status": "done", "path": video_path}
-            cache[question] = video_path
+            jobs[job_id] = {
+                "status": "done",
+                "path": video_path,
+                "narration_path": narration_path if narration_ok else None
+            }
+            cache[question] = jobs[job_id]
         else:
             jobs[job_id] = {"status": "error", "error": result.stderr[-500:]}
     except Exception as e:
@@ -166,9 +224,9 @@ def ask():
     if not question:
         return jsonify({"error": "No question"}), 400
 
-    if question in cache and os.path.exists(cache[question]):
+    if question in cache and os.path.exists(cache[question]["path"]):
         job_id = "cached_" + str(uuid.uuid4())[:8]
-        jobs[job_id] = {"status": "done", "path": cache[question]}
+        jobs[job_id] = cache[question]
         return jsonify({"job_id": job_id, "cached": True})
 
     job_id = str(uuid.uuid4())[:8]
@@ -188,6 +246,14 @@ def video(job_id):
     if job and job["status"] == "done":
         return send_file(job["path"], mimetype="video/mp4")
     return jsonify({"error": "Not ready"}), 404
+
+
+@app.route("/narration/<job_id>")
+def narration(job_id):
+    job = jobs.get(job_id)
+    if job and job.get("narration_path") and os.path.exists(job["narration_path"]):
+        return send_file(job["narration_path"], mimetype="audio/mpeg")
+    return jsonify({"error": "Not available"}), 404
 
 
 if __name__ == "__main__":
